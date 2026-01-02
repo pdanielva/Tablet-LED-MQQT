@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">Tablet LED</string>
+    <string name="on">ON</string>
+    <string name="off">OFF</string>
+    <string name="red">Red</string>
+    <string name="green">Green</string>
+    <string name="blue">Blue</string>
+    <string name="brightness">Brightness</string>
+    <string name="status">Status</string>
+</resources>

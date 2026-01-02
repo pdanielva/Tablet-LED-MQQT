@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<PreferenceScreen
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <!-- MQTT Broker -->
+    <PreferenceCategory android:title="MQTT Broker">
+        <EditTextPreference
+            android:key="mqtt_uri"
+            android:title="MQTT URI"
+            android:dialogTitle="MQTT URI"
+            android:defaultValue="tcp://192.168.3.10:1883"
+            app:useSimpleSummaryProvider="true" />
+
+        <EditTextPreference
+            android:key="mqtt_user"
+            android:title="MQTT Username"
+            android:dialogTitle="MQTT Username"
+            android:defaultValue=""
+            app:useSimpleSummaryProvider="true" />
+
+        <EditTextPreference
+            android:key="mqtt_pass"
+            android:title="MQTT Password"
+            android:dialogTitle="MQTT Password"
+            android:defaultValue=""
+            android:inputType="textPassword" />
+    </PreferenceCategory>
+
+    <!-- Topics & Discovery -->
+    <PreferenceCategory android:title="Topics &amp; Discovery">
+        <EditTextPreference
+            android:key="base_topic"
+            android:title="Base Topic"
+            android:dialogTitle="Base Topic"
+            android:defaultValue="tablet/led"
+            app:useSimpleSummaryProvider="true" />
+
+        <SwitchPreferenceCompat
+            android:key="enable_discovery"
+            android:title="Enable Home Assistant Discovery"
+            android:summary="Publish discovery config so HA auto-creates/updates the light"
+            android:defaultValue="true" />
+    </PreferenceCategory>
+
+</PreferenceScreen>
