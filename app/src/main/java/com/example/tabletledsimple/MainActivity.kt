@@ -40,6 +40,7 @@ class MainActivity : AppCompatActivity() {
         ContextCompat.startForegroundService(
             this, Intent(this, MqttService::class.java)
         )
+        askToIgnoreBatteryOptimization()
 
 
         // Stop
@@ -215,5 +216,20 @@ class MainActivity : AppCompatActivity() {
         }
 
         status("Ready")
+    }
+
+    /** Android may stop background services to save battery; ask once to be exempt. */
+    private fun askToIgnoreBatteryOptimization() {
+        try {
+            val pm = getSystemService(android.os.PowerManager::class.java)
+            if (pm != null && !pm.isIgnoringBatteryOptimizations(packageName)) {
+                startActivity(
+                    Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                        .setData(android.net.Uri.parse("package:$packageName"))
+                )
+            }
+        } catch (t: Throwable) {
+            android.util.Log.w("MainActivity", "Battery optimization request failed", t)
+        }
     }
 }

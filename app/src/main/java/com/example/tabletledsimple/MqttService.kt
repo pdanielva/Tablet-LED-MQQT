@@ -8,11 +8,13 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import org.eclipse.paho.client.mqttv3.IMqttDeliveryToken
-import org.eclipse.paho.client.mqttv3.MqttCallback
+import org.eclipse.paho.client.mqttv3.MqttCallbackExtended
 import org.eclipse.paho.client.mqttv3.MqttClient
 import org.eclipse.paho.client.mqttv3.MqttConnectOptions
 import org.eclipse.paho.client.mqttv3.MqttMessage
@@ -22,7 +24,18 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
-class MqttService : Service(), MqttCallback {
+/*
+ * Keeps one MQTT connection to Home Assistant and drives the LED from
+ * "<base>/set" commands.
+ *
+ * Reliability (2026-12): the connection used to go deaf after any broker
+ * restart or Wi-Fi drop: Paho reconnected on its own, but with a clean
+ * session the broker forgot the subscription and nothing re-subscribed.
+ * Now every (re)connect re-subscribes and re-publishes discovery + state
+ * (connectComplete), a failed first connect keeps retrying, only one client
+ * ever exists, and the LED is restored to its saved state on start.
+ */
+class MqttService : Service(), MqttCallbackExtended {
 
     companion object {
         private const val TAG = "MqttService"
@@ -37,7 +50,11 @@ class MqttService : Service(), MqttCallback {
         private const val K_B = "b"
         private const val K_BR = "br"
         private const val K_LASTNZ = "last_nonzero_br"
+        private const val RETRY_MS = 30_000L
     }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val retryConnect = Runnable { connectIfNeeded() }
 
     private lateinit var client: MqttClient
     private val connectStarted = AtomicBoolean(false)
@@ -106,49 +123,67 @@ class MqttService : Service(), MqttCallback {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(NOTIF_ID, buildNotif("Starting…"))
         loadSettings()
-
-        if (connectStarted.compareAndSet(false, true)) {
-            Thread {
-                try {
-                    Log.d(TAG, "Connecting to $mqttUri … (user=${mqttUser ?: "(none)"} passLen=${mqttPass?.length ?: 0})")
-                    client = MqttClient(mqttUri, uniqueId, null)
-                    client.setCallback(this)
-
-                    val opts = MqttConnectOptions().apply {
-                        isAutomaticReconnect = true
-                        isCleanSession = true
-                        connectionTimeout = 10
-                        keepAliveInterval = 30
-                        mqttUser?.let { userName = it }
-                        mqttPass?.let { password = it.toCharArray() }
-                    }
-
-                    client.connect(opts)
-                    Log.d(TAG, "Connected")
-                    updateNotif("Connected")
-
-                    if (discoveryEnabled) publishDiscoveryRetained()
-
-                    client.subscribe(cmdTopic, 0)
-                    client.subscribe(stateTopic, 0) // we’ll ignore anything that lands here
-                    Log.d(TAG, "Subscribed to $cmdTopic (and observing $stateTopic)")
-
-                    // Publish current state
-                    publishState(off = !isOn)
-                } catch (t: Throwable) {
-                    Log.e(TAG, "MQTT connect error", t)
-                    updateNotif("Connect error: ${t.message}")
-                    connectStarted.set(false)
-                }
-            }.start()
-        } else {
-            updateNotif(if (::client.isInitialized && client.isConnected) "Connected" else "Starting…")
-        }
+        restoreLed()
+        connectIfNeeded()
         return START_STICKY
     }
 
+    /** Put the LED back the way it was (e.g. after a reboot or an app update). */
+    private fun restoreLed() {
+        worker.execute {
+            try {
+                // Same rule as an ON command: brightness 0 means "use the last non-zero".
+                val br = currentBr.get().takeIf { it > 0 } ?: lastNonZeroBr.get().coerceIn(1, 255)
+                if (isOn) LedController.applyRgbBrightness(currentR.get(), currentG.get(), currentB.get(), br)
+                else LedController.off()
+            } catch (t: Throwable) {
+                Log.e(TAG, "LED restore error", t)
+            }
+        }
+    }
+
+    /**
+     * One client for the life of the service. Paho's automatic reconnect
+     * handles drops after the first successful connect; until then, retry
+     * every RETRY_MS (e.g. tablet boots before Wi-Fi or the broker is up).
+     */
+    private fun connectIfNeeded() {
+        if (::client.isInitialized && client.isConnected) {
+            updateNotif("Connected")
+            return
+        }
+        if (!connectStarted.compareAndSet(false, true)) return
+        Thread {
+            try {
+                if (!::client.isInitialized) {
+                    client = MqttClient(mqttUri, uniqueId, null)
+                    client.setCallback(this)
+                }
+                val opts = MqttConnectOptions().apply {
+                    isAutomaticReconnect = true
+                    isCleanSession = true
+                    connectionTimeout = 10
+                    keepAliveInterval = 30
+                    mqttUser?.let { userName = it }
+                    mqttPass?.let { password = it.toCharArray() }
+                }
+                Log.d(TAG, "Connecting to $mqttUri … (user=${mqttUser ?: "(none)"} passLen=${mqttPass?.length ?: 0})")
+                client.connect(opts)
+                // connectComplete() subscribes and publishes.
+            } catch (t: Throwable) {
+                Log.e(TAG, "MQTT connect error; retrying in ${RETRY_MS / 1000}s", t)
+                updateNotif("Can't reach MQTT, retrying: ${t.message}")
+                connectStarted.set(false)
+                mainHandler.removeCallbacks(retryConnect)
+                mainHandler.postDelayed(retryConnect, RETRY_MS)
+            }
+        }.start()
+    }
+
     override fun onDestroy() {
+        mainHandler.removeCallbacks(retryConnect)
         try { if (::client.isInitialized && client.isConnected) client.disconnect() } catch (_: Throwable) {}
+        try { if (::client.isInitialized) client.close() } catch (_: Throwable) {}
         worker.shutdown()
         super.onDestroy()
     }
@@ -156,10 +191,32 @@ class MqttService : Service(), MqttCallback {
     override fun onBind(intent: Intent?): IBinder? = null
 
     // ===== MQTT Callbacks =====
+    /** Called after the first connect AND after every automatic reconnect. */
+    override fun connectComplete(reconnect: Boolean, serverURI: String?) {
+        Log.d(TAG, "connectComplete(reconnect=$reconnect) $serverURI")
+        // Never call the blocking client from inside a Paho callback: the
+        // callback thread is the one that would deliver the SUBACK, so
+        // subscribe() would wait forever and no message would arrive again.
+        worker.execute {
+            try {
+                client.subscribe(cmdTopic, 0)
+                Log.d(TAG, "Subscribed to $cmdTopic")
+                if (discoveryEnabled) publishDiscoveryRetained()
+                publishState(off = !isOn)
+                updateNotif(if (reconnect) "Connected (reconnected)" else "Connected")
+            } catch (t: Throwable) {
+                Log.e(TAG, "Subscribe after connect failed", t)
+                updateNotif("Subscribe error: ${t.message}")
+            }
+        }
+    }
+
     override fun connectionLost(cause: Throwable?) {
-        Log.w(TAG, "Connection lost", cause)
-        updateNotif("Disconnected")
-        connectStarted.set(false)
+        // Paho keeps reconnecting on its own (automatic reconnect); don't
+        // start a second client here, or the two would keep kicking each
+        // other off the broker (same client id).
+        Log.w(TAG, "Connection lost; reconnecting", cause)
+        updateNotif("Reconnecting…")
     }
 
     override fun messageArrived(topic: String?, message: MqttMessage?) {
